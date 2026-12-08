@@ -14,6 +14,7 @@ rules_version = '2';
 //  (구매 내역은 teams/{teamId} 문서의 purchases 필드 — 교사만 쓰기)
 //  roster/{sid}                학번 → {name, teamId} (교사만 쓰기, 본인 읽기)
 //  links/{uid}                 로그인한 학생 기기 → {sid, name, at}
+//  seteuk/{sid}                교사가 쓰는 학생별 세특 (교사만 읽고 쓰기)
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -98,6 +99,11 @@ service cloud.firestore {
         && d.data is string && d.data.size() < 950000
         && d.data.matches('^data:image/jpeg;base64,[A-Za-z0-9+/=]+$')
         && ptext(d, 'updatedAt', 40);
+    }
+
+    // 교사용 세특: 교사만 읽고 쓴다(학생은 자기 것도 볼 수 없다).
+    match /seteuk/{sid} {
+      allow read, write: if isTeacher();
     }
 
     match /links/{uid} {

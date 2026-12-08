@@ -360,7 +360,7 @@ const PREVIEW_BLOCK = '미리보기 중에는 저장되지 않습니다. 실제�
 function page(html, active) {
   const me = state.me;
   const links = me.role === 'teacher'
-    ? [['dashboard', '#/dashboard', '대시보드'], ['logs', '#/logs', '차시 기록'], ['attendance', '#/attendance', '출결'], ['reports', '#/reports', '최종 보고서'], ['budget', '#/budget', '예산'], ['pins', '#/pins', '접속 안내'], ['settings', '#/settings', '설정']]
+    ? [['dashboard', '#/dashboard', '대시보드'], ['logs', '#/logs', '차시 기록'], ['attendance', '#/attendance', '출결'], ['reports', '#/reports', '최종 보고서'], ['seteuk', '#/seteuk', '세특'], ['budget', '#/budget', '예산'], ['pins', '#/pins', '접속 안내'], ['settings', '#/settings', '설정']]
     : [['report', `#/team/${me.teamId}/report`, '최종 보고서'], ['poster', `#/team/${me.teamId}/poster`, '포스터'], ['guide', '#/poster-guide', '포스터 가이드']];
   $app.innerHTML = `
     <header class="topbar"><div class="wrap topbar-in">
@@ -396,6 +396,7 @@ async function route() {
       if (parts[0] === 'attendance') return await renderAttendance(Number(parts[1]) || 0);
       if (parts[0] === 'budget') return await renderBudgetOverview();
       if (parts[0] === 'reports') return await renderReports(parts[1] === 'all', parts[2]);
+      if (parts[0] === 'seteuk') return parts[1] && parts[2] ? await renderSeteuk(parts[1], decodeURIComponent(parts[2])) : await renderSeteukList();
       if (parts[0] === 'team' && parts[1] && parts[2] === 'report' && parts[3]) return await renderReport(parts[1], parts[3]);
       if (parts[0] === 'team' && parts[1] && parts[2] === 'poster') return await renderPoster(parts[1]);
       if (parts[0] === 'team' && parts[2] === 's' && parts[3] && parts[4] === 'edit') return await renderLog(parts[1], Number(parts[3]), true);
@@ -1139,7 +1140,7 @@ async function renderReport(teamId, sid) {
     page(`
       <div class="crumb no-print"><a href="#/reports">최종 보고서</a> › ${esc(team.name)} › ${esc(m.name)}</div>
       <div class="page-head no-print"><h1>최종 보고서</h1>
-        <div class="actions"><button class="btn" onclick="window.print()">🖨 인쇄</button></div></div>
+        <div class="actions"><a class="btn" href="#/seteuk/${team.id}/${esc(m.sid)}">세특 쓰기</a><button class="btn" onclick="window.print()">🖨 인쇄</button></div></div>
       ${reportSheet(team, m, r)}
       <div class="card review-panel no-print">
         <h2>교사 확인</h2>
@@ -1812,6 +1813,226 @@ function renderPosterGuide() {
   const scale = () => $$('.pguide').forEach(el => { el.style.zoom = Math.min(1, stage.clientWidth / el.offsetWidth); });
   scale();
   window.onresize = scale;
+}
+
+// ---------- 세특 작성 (교사 전용) ----------
+// 학생의 최종 보고서를 옆에 두고 교사가 세특을 쓴다.
+// seteuk/{학번} 문서는 교사만 읽고 쓴다(firestore.rules). 학생 화면에는 이 메뉴와 경로가 없다.
+
+const SETEUK_MAX_BYTES = 1500;
+// 기재요령상 확인이 필요한 낱말(상호·기관명, 대회·수상, 논문 등). 걸린다고 다 틀린 것은 아니고 한 번 더 보라는 뜻.
+const SETEUK_WATCH = ['유튜브', '네이버', '구글', '위키', '블로그', '카페', '갤러리', '티스토리', '지피티', 'GPT', '제미나이',
+  '대회', '수상', '논문', '특허', '자격증', '모의고사', '방과후', '학원'];
+
+function seteukCount(t) {
+  return {
+    chars: t.length,
+    noSpace: t.replace(/\s/g, '').length,
+    bytes: [...t].reduce((n, c) => n + (c.charCodeAt(0) > 127 ? 3 : 1), 0),
+  };
+}
+
+function seteukLint(t) {
+  const w = [];
+  const sp = t.match(/[·•※★☆◆◇■□▶▷→←↑↓「」『』《》〈〉【】]/g);
+  if (sp) w.push(`특수문자 ${[...new Set(sp)].join(' ')} — 기재요령은 특수문자를 피하라고 합니다.`);
+  if (/다\.(\s|$)/.test(t)) w.push('‘~다.’로 끝난 문장이 있습니다. 명사형 어미(~함, ~임)로 끝내세요.');
+  if (/\n/.test(t.trim())) w.push('줄바꿈이 있습니다. 한 문단으로 쓰고, 줄바꿈도 1바이트로 셉니다.');
+  const watch = SETEUK_WATCH.filter(k => t.toLowerCase().includes(k.toLowerCase()));
+  if (watch.length) w.push(`확인할 낱말: ${watch.join(', ')} — 상호·기관명, 대회·수상, 논문 등은 쓸 수 없습니다.`);
+  return w;
+}
+
+// {학번: {text, teamId, name, done, updatedAt}} 또는 보안 규칙이 없으면 null
+async function fetchSeteuk() {
+  try {
+    const out = {};
+    (await getDocs(collection(db, 'seteuk'))).forEach(d => { out[d.id] = d.data(); });
+    return out;
+  } catch (e) {
+    if (e.code === 'permission-denied') return null;
+    throw e;
+  }
+}
+
+async function fetchTeamsOrdered() {
+  return (await getDocs(collection(db, 'teams'))).docs
+    .map(d => ({ id: d.id, ...d.data() }))
+    .sort((a, b) => (a.order ?? 999) - (b.order ?? 999) || a.name.localeCompare(b.name, 'ko'));
+}
+
+const SETEUK_RULES_NOTICE = `<div class="card"><h2>보안 규칙 게시 필요</h2><p>세특은 교사만 볼 수 있도록 새 보안 규칙으로 보호합니다. 저장소의 <code>firestore.rules</code>를 Firebase 콘솔 <b>Firestore → 규칙</b>에 붙여 넣고 [게시]해 주세요.</p></div>`;
+
+async function renderSeteukList() {
+  const [teams, seteuk] = await Promise.all([fetchTeamsOrdered(), fetchSeteuk()]);
+  if (!seteuk) return page(SETEUK_RULES_NOTICE, 'seteuk');
+  await Promise.all(teams.map(async t => { t.reports = (await fetchReports(t.id)) || {}; }));
+  const all = teams.flatMap(t => t.members.map(m => ({ t, m, r: t.reports[m.sid] || emptyReport(), s: seteuk[m.sid] || {} })));
+  const written = all.filter(x => (x.s.text || '').trim());
+
+  page(`
+    <div class="page-head">
+      <div><h1>세특 작성</h1><p class="muted small">교사만 볼 수 있습니다. 학생 이름을 누르면 최종 보고서를 옆에 두고 세특을 쓰고 고칠 수 있습니다.</p></div>
+      <div class="actions"><button class="btn" id="st-import-open">초안 붙여넣기</button><button class="btn" id="st-csv">⬇ 세특 CSV</button></div>
+    </div>
+    <div class="card" id="st-import" hidden>
+      <h2 style="margin-bottom:6px">초안 붙여넣기</h2>
+      <p class="small muted" style="margin-top:0">한 줄에 한 명씩 <code>학번 이름|세특 내용</code> 형식으로 붙여 넣거나 같은 형식의 .txt 파일을 고르세요. 학번으로 학생을 찾습니다.</p>
+      <textarea id="st-import-text" rows="8" placeholder="10709 홍길동|키보드의 입력 원리를 탐구하며 …"></textarea>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">
+        <label class="btn btn-sm" style="margin:0;font-weight:500">📄 파일에서 읽기<input type="file" id="st-import-file" accept=".txt,text/plain" hidden></label>
+        <label class="small" style="display:inline-flex;gap:6px;align-items:center;margin:0;font-weight:500"><input type="checkbox" id="st-import-over"> 이미 쓴 세특도 덮어쓰기</label>
+        <span style="flex:1"></span>
+        <button class="btn-primary" id="st-import-run">불러오기</button>
+      </div>
+      <p class="err" id="st-import-err"></p>
+    </div>
+    <div class="stats">
+      <div class="stat"><div class="num">${written.length}<small> / ${all.length}</small></div><div class="lbl">세특 작성</div></div>
+      <div class="stat"><div class="num">${all.filter(x => x.s.done).length}</div><div class="lbl">확정</div></div>
+      <div class="stat"><div class="num">${all.filter(x => DONE.includes(x.r.status)).length}<small> / ${all.length}</small></div><div class="lbl">최종 보고서 제출</div></div>
+      <div class="stat ${written.some(x => seteukLint(x.s.text).length) ? 'alert' : ''}"><div class="num">${written.filter(x => seteukLint(x.s.text).length).length}</div><div class="lbl">확인할 점이 있는 세특</div></div>
+    </div>
+    ${teams.map(t => `
+      <div class="section-title"><h2>${esc(t.name)}</h2><span class="muted small">${esc(t.topic)}</span></div>
+      <div class="table-scroll"><table class="st-table">
+        <thead><tr><th>학생</th><th>최종 보고서</th><th>세특</th><th class="num">분량</th><th></th></tr></thead>
+        <tbody>${t.members.map(m => {
+          const r = t.reports[m.sid] || emptyReport();
+          const s = seteuk[m.sid] || {};
+          const text = (s.text || '').trim();
+          const c = seteukCount(text);
+          const lint = text ? seteukLint(text) : [];
+          return `<tr>
+            <td class="nm"><a href="#/seteuk/${t.id}/${esc(m.sid)}"><b>${esc(m.name)}</b></a> <span class="small muted">${esc(m.sid)}</span></td>
+            <td><span class="badge ${STATUS[r.status].cls}">${STATUS[r.status].label}</span></td>
+            <td class="st-preview">${text ? `${s.done ? '<span class="badge st-approved">확정</span> ' : ''}${lint.length ? '<span class="badge st-revise" title="' + esc(lint.join('\n')) + '">확인</span> ' : ''}${esc(text.slice(0, 70))}${text.length > 70 ? '…' : ''}` : '<span class="muted">아직 없음</span>'}</td>
+            <td class="num small">${text ? `${c.chars}자<br><span class="${c.bytes > SETEUK_MAX_BYTES ? 'over' : 'muted'}">${c.bytes}B</span>` : ''}</td>
+            <td><a class="btn btn-sm" href="#/seteuk/${t.id}/${esc(m.sid)}">${text ? '보기·고치기' : '쓰기'}</a></td>
+          </tr>`;
+        }).join('') || '<tr><td class="muted" colspan="5">팀원이 없습니다.</td></tr>'}</tbody>
+      </table></div>`).join('')}
+    <p class="small muted" style="margin-top:14px">분량은 공백 포함 글자 수와 NEIS 바이트(한글 3, 영문·숫자·공백 1)입니다. 세특 한도는 ${SETEUK_MAX_BYTES.toLocaleString('ko-KR')}바이트(한글 500자)이며, 영역별 한도는 학교 기준을 따르세요.</p>`, 'seteuk');
+
+  $('#st-import-open').onclick = () => { $('#st-import').hidden = !$('#st-import').hidden; };
+  $('#st-import-file').onchange = async e => {
+    const f = e.target.files[0];
+    if (f) $('#st-import-text').value = await f.text();
+  };
+  $('#st-import-run').onclick = async () => {
+    $('#st-import-err').textContent = '';
+    const bySid = new Map(all.map(x => [x.m.sid, x]));
+    const lines = $('#st-import-text').value.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+    const over = $('#st-import-over').checked;
+    const batch = writeBatch(db);
+    const done = [], skipped = [], unknown = [];
+    for (const line of lines) {
+      const m = line.match(/^([0-9A-Za-z-]+)[^|]*\|\s*(.+)$/);
+      if (!m) { unknown.push(line.slice(0, 15)); continue; }
+      const x = bySid.get(m[1]);
+      if (!x) { unknown.push(m[1]); continue; }
+      if ((x.s.text || '').trim() && !over) { skipped.push(x.m.name); continue; }
+      batch.set(doc(db, 'seteuk', x.m.sid), { text: m[2].trim(), teamId: x.t.id, name: x.m.name, done: false, updatedAt: new Date().toISOString() }, { merge: true });
+      done.push(x.m.name);
+    }
+    if (!done.length) {
+      $('#st-import-err').textContent = `불러올 내용이 없습니다.${skipped.length ? ` 이미 세특이 있는 학생 ${skipped.length}명은 건너뛰었습니다(덮어쓰기를 체크하면 바꿉니다).` : ''}${unknown.length ? ` 명단에서 찾지 못한 줄: ${unknown.join(', ')}` : ''}`;
+      return;
+    }
+    try {
+      await batch.commit();
+      toast(`${done.length}명의 세특을 불러왔습니다.${skipped.length ? ` ${skipped.length}명은 건너뜀.` : ''}${unknown.length ? ` 찾지 못한 줄 ${unknown.length}개.` : ''}`);
+      route();
+    } catch (e) {
+      $('#st-import-err').textContent = friendlyError(e);
+    }
+  };
+  $('#st-csv').onclick = () => saveCsv([
+    ['팀명', '학번', '이름', '세특', '글자 수(공백 포함)', '바이트', '확정'],
+    ...all.map(({ t, m, s }) => {
+      const text = (s.text || '').trim();
+      const c = seteukCount(text);
+      return [t.name, m.sid, m.name, text, text ? c.chars : '', text ? c.bytes : '', s.done ? 'O' : ''];
+    }),
+  ], `SLAT_세특_${todayStr()}.csv`);
+}
+
+async function renderSeteuk(teamId, sid) {
+  const [teams, { team }, r, snap] = await Promise.all([
+    fetchTeamsOrdered(), fetchTeam(teamId), fetchReport(teamId, sid).catch(() => emptyReport()),
+    getDoc(doc(db, 'seteuk', sid)).catch(e => (e.code === 'permission-denied' ? null : Promise.reject(e))),
+  ]);
+  if (!snap) return page(SETEUK_RULES_NOTICE, 'seteuk');
+  const m = team.members.find(x => x.sid === sid);
+  if (!m) throw new Error('팀원을 찾을 수 없습니다.');
+  const s = snap.exists() ? snap.data() : {};
+  const order = teams.flatMap(t => t.members.map(x => ({ teamId: t.id, sid: x.sid, name: x.name })));
+  const i = order.findIndex(x => x.teamId === teamId && x.sid === sid);
+  const prev = order[i - 1], next = order[i + 1];
+  const nav = x => `#/seteuk/${x.teamId}/${encodeURIComponent(x.sid)}`;
+
+  page(`
+    <div class="crumb"><a href="#/seteuk">세특 작성</a> › ${esc(team.name)} › ${esc(m.name)}</div>
+    <div class="page-head">
+      <div><h1>${esc(m.name)} <span class="muted small">${esc(m.sid)} · ${esc(team.name)}</span></h1>
+        <p class="muted small">왼쪽은 학생이 제출한 최종 보고서, 오른쪽은 세특입니다. 세특은 교사만 볼 수 있습니다.</p></div>
+      <div class="actions">${prev ? `<a class="btn" href="${nav(prev)}">‹ ${esc(prev.name)}</a>` : ''}${next ? `<a class="btn" href="${nav(next)}">${esc(next.name)} ›</a>` : ''}</div>
+    </div>
+    <div class="seteuk-layout">
+      <div class="seteuk-report">${r.status === 'empty' ? '<div class="card muted">아직 작성한 최종 보고서가 없습니다.</div>' : reportSheet(team, m, r)}</div>
+      <div class="card seteuk-editor">
+        <div class="seteuk-editor-head"><h2>세특</h2>
+          <label class="small" style="display:inline-flex;gap:6px;align-items:center;margin:0;font-weight:500"><input type="checkbox" id="st-done" ${s.done ? 'checked' : ''}> 확정</label></div>
+        <textarea id="st-text" rows="12" placeholder="보고서를 읽고 직접 관찰한 내용을 바탕으로 쓰세요.">${esc(s.text || '')}</textarea>
+        <div class="st-count" id="st-count"></div>
+        <div class="progress budget-bar"><span id="st-bar" style="width:0;background:var(--accent)"></span></div>
+        <ul class="st-lint" id="st-lint"></ul>
+        <div class="form-actions">
+          <span class="grow small" id="st-saved">${s.updatedAt ? `마지막 저장 ${fmtDateTime(s.updatedAt)}` : '저장 전'}</span>
+          <button type="button" id="st-copy">복사</button>
+          <button type="button" class="btn-primary" id="st-save">저장</button>
+        </div>
+        <p class="err" id="st-err"></p>
+        <details class="small"><summary>쓸 때 확인할 것</summary><ul class="st-tips">
+          <li>교사가 직접 관찰한 내용을 근거로 씁니다. 학생 보고서는 참고 자료입니다.</li>
+          <li>어떤 과제였는지, 막힌 지점과 대응, 처음과 나중의 변화, 다음 공부로 이어진 흐름이 보이게 씁니다.</li>
+          <li>일반적인 칭찬보다 구체적인 장면을 씁니다. 고교 수준을 넘는 내용은 학생이 설명할 수 있는지 확인합니다.</li>
+          <li>상호·기관·강사명, 대회·수상, 논문, 자격증은 쓸 수 없습니다. AI가 만든 문장은 그대로 넣지 말고 고쳐 씁니다.</li>
+        </ul></details>
+      </div>
+    </div>`, 'seteuk');
+
+  const ta = $('#st-text');
+  const update = () => {
+    const t = ta.value.trim();
+    const c = seteukCount(t);
+    $('#st-count').innerHTML = `<b>${c.chars}</b>자 (공백 제외 ${c.noSpace}자) · <b class="${c.bytes > SETEUK_MAX_BYTES ? 'over' : ''}">${c.bytes.toLocaleString('ko-KR')}</b> / ${SETEUK_MAX_BYTES.toLocaleString('ko-KR')}바이트`;
+    $('#st-bar').style.width = `${Math.min(100, c.bytes / SETEUK_MAX_BYTES * 100)}%`;
+    $('#st-bar').style.background = c.bytes > SETEUK_MAX_BYTES ? 'var(--danger)' : 'var(--accent)';
+    const lint = t ? seteukLint(t) : [];
+    $('#st-lint').innerHTML = lint.map(x => `<li>⚠ ${esc(x)}</li>`).join('');
+  };
+  update();
+  ta.addEventListener('input', () => { state.dirty = true; update(); });
+  $('#st-done').onchange = () => { state.dirty = true; };
+  $('#st-copy').onclick = async () => {
+    try { await navigator.clipboard.writeText(ta.value.trim()); toast('복사했습니다.'); } catch { ta.select(); toast('선택했습니다. Ctrl+C로 복사하세요.'); }
+  };
+  $('#st-save').onclick = async () => {
+    $('#st-err').textContent = '';
+    $('#st-save').disabled = true;
+    try {
+      const now = new Date().toISOString();
+      await setDoc(doc(db, 'seteuk', sid), { text: ta.value.trim(), teamId, name: m.name, done: $('#st-done').checked, updatedAt: now }, { merge: true });
+      state.dirty = false;
+      $('#st-saved').textContent = `마지막 저장 ${fmtDateTime(now)}`;
+      toast('저장했습니다.');
+    } catch (e) {
+      $('#st-err').textContent = friendlyError(e);
+    } finally {
+      $('#st-save').disabled = false;
+    }
+  };
 }
 
 // ---------- 출결 (교사) ----------

@@ -423,6 +423,20 @@ body:has(#poster-form) .wrap { max-width: 1500px; }
 .pguide.g-tips .g-check { margin-top: 3mm; display: grid; grid-template-columns: 1fr 1fr; gap: 1mm 4mm; }
 .pguide.g-tips .g-check h2 { grid-column: 1 / -1; }
 
+/* ---------- 세특 작성 (교사) ---------- */
+.seteuk-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 440px); gap: 20px; align-items: start; }
+.seteuk-report .rdoc { margin: 0; max-width: none; padding: 22px 24px; font-size: 14px; }
+.seteuk-editor { position: sticky; top: 12px; }
+.seteuk-editor-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+.seteuk-editor textarea { min-height: 300px; line-height: 1.7; font-size: 15px; }
+.st-count { font-size: 13px; color: var(--muted); margin: 8px 0 4px; }
+.st-count b.over, .num .over { color: var(--danger); }
+.st-lint { list-style: none; padding: 0; margin: 8px 0 0; font-size: 13px; color: var(--st-revise-fg); }
+.st-lint li { margin-bottom: 4px; }
+.st-tips { margin: 6px 0 0; padding-left: 18px; color: var(--muted); }
+.st-table .nm { white-space: nowrap; }
+.st-table .st-preview { min-width: 260px; font-size: 13px; color: var(--text); }
+
 @media print {
   .topbar, .no-print, #toast { display: none !important; }
   body { background: #fff; }
@@ -449,6 +463,8 @@ body:has(#poster-form) .wrap { max-width: 1500px; }
 
 @media (max-width: 820px) {
   .log-layout { grid-template-columns: 1fr; }
+  .seteuk-layout { grid-template-columns: 1fr; }
+  .seteuk-editor { position: static; }
   .poster-layout { grid-template-columns: 1fr; }
   .poster-side { position: static; }
   .plan-box { position: static; }
