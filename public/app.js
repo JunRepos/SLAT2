@@ -698,9 +698,12 @@ function saveCsv(rows, filename) {
     const s = String(v ?? '');
     return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
-  const blob = new Blob(['\ufeff' + rows.map(r => r.map(cell).join(',')).join('\r\n')], { type: 'text/csv;charset=utf-8' });
+  saveFile('\ufeff' + rows.map(r => r.map(cell).join(',')).join('\r\n'), filename, 'text/csv;charset=utf-8');
+}
+
+function saveFile(content, filename, type) {
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
+  a.href = URL.createObjectURL(new Blob([content], { type }));
   a.download = filename;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
@@ -1873,7 +1876,7 @@ async function renderSeteukList() {
   page(`
     <div class="page-head">
       <div><h1>세특 작성</h1><p class="muted small">교사만 볼 수 있습니다. 학생 이름을 누르면 최종 보고서를 옆에 두고 세특을 쓰고 고칠 수 있습니다.</p></div>
-      <div class="actions"><button class="btn" id="st-import-open">초안 붙여넣기</button><button class="btn" id="st-csv">⬇ 세특 CSV</button></div>
+      <div class="actions"><button class="btn" id="st-import-open">초안 붙여넣기</button><button class="btn" id="st-html">⬇ 보고서+세특 HTML</button><button class="btn" id="st-csv">⬇ 세특 CSV</button></div>
     </div>
     <div class="card" id="st-import" hidden>
       <h2 style="margin-bottom:6px">초안 붙여넣기</h2>
@@ -1955,6 +1958,96 @@ async function renderSeteukList() {
       return [t.name, m.sid, m.name, text, text ? c.chars : '', text ? c.bytes : '', s.done ? 'O' : ''];
     }),
   ], `SLAT_세특_${todayStr()}.csv`);
+  $('#st-html').onclick = async () => {
+    const css = await fetch('style.css').then(r => (r.ok ? r.text() : '')).catch(() => '');
+    saveFile(seteukExportHtml(css, teams, seteuk), `SLAT_보고서_세특_${todayStr()}.html`, 'text/html;charset=utf-8');
+  };
+}
+
+const SETEUK_EXPORT_CSS = `
+body { background: var(--bg); }
+.x-wrap { max-width: 1320px; margin: 0 auto; padding: 28px 20px 60px; }
+.x-cover h1 { font-size: 24px; margin: 0 0 4px; }
+.x-cover p { margin: 2px 0; }
+.x-warn { color: var(--danger); font-weight: 700; }
+.x-toc { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin-top: 18px; }
+.x-toc section { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 16px; }
+.x-toc h2 { font-size: 15px; margin: 0 0 6px; }
+.x-toc ol { margin: 0; padding-left: 20px; }
+.x-toc li { margin: 3px 0; }
+.x-toc a { color: var(--text); }
+.x-student { margin-top: 40px; scroll-margin-top: 12px; }
+.x-bar { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; border-bottom: 2px solid var(--accent); padding-bottom: 6px; margin-bottom: 14px; }
+.x-bar b { font-size: 18px; }
+.x-bar .x-team { color: var(--muted); }
+.x-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(300px, 430px); gap: 20px; align-items: start; }
+.x-report .rdoc { margin: 0; max-width: none; padding: 22px 24px; font-size: 14px; }
+.x-seteuk { position: sticky; top: 12px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); padding: 16px 18px; }
+.x-seteuk h2 { font-size: 15px; margin: 0 0 10px; }
+.x-text { margin: 0; font-size: 15px; line-height: 1.85; text-align: justify; word-break: keep-all; overflow-wrap: anywhere; }
+.x-count { margin: 12px 0 0; font-size: 13px; color: var(--muted); }
+.x-count .over { color: var(--danger); }
+.x-empty { color: var(--muted); }
+.x-top { display: inline-block; margin-top: 12px; font-size: 13px; }
+@media (max-width: 820px) {
+  .x-grid { grid-template-columns: minmax(0, 1fr); }
+  .x-seteuk { position: static; order: -1; }
+}
+@media print {
+  @page { size: A4; margin: 14mm 15mm; }
+  body { background: #fff; }
+  .x-wrap { padding: 0; max-width: none; }
+  .x-student { break-before: page; margin: 0; }
+  .x-grid { display: flex; flex-direction: column; gap: 10px; }
+  .x-seteuk { order: -1; position: static; box-shadow: none; border: 1.5px solid #111; border-radius: 0; break-inside: avoid; }
+  .x-text { font-size: 11pt; }
+  .x-report .report-sheet { break-after: auto; }
+  .x-top { display: none; }
+}`;
+
+// 모든 학생의 최종 보고서와 세특을 나란히 담은 HTML 한 파일. 로그인 없이 열리며, 인쇄하면 학생마다 새 쪽(세특 → 보고서).
+function seteukExportHtml(css, teams, seteuk) {
+  const groups = teams.map(t => ({ t, list: t.members.map(m => ({ m, r: (t.reports || {})[m.sid] || emptyReport(), s: seteuk[m.sid] || {} })) }));
+  const total = groups.reduce((n, g) => n + g.list.length, 0);
+  const box = s => {
+    const text = (s.text || '').trim();
+    if (!text) return '<p class="x-empty">아직 세특이 없습니다.</p>';
+    const c = seteukCount(text);
+    return `<p class="x-text">${esc(text)}</p>
+      <p class="x-count">${c.chars}자 · <b class="${c.bytes > SETEUK_MAX_BYTES ? 'over' : ''}">${c.bytes.toLocaleString('ko-KR')}</b> / ${SETEUK_MAX_BYTES.toLocaleString('ko-KR')}바이트</p>`;
+  };
+  const badges = (r, s) => `<span class="badge ${STATUS[r.status].cls}">보고서 ${STATUS[r.status].label}</span>${(s.text || '').trim() ? (s.done ? ' <span class="badge st-approved">세특 확정</span>' : ' <span class="badge st-draft">세특 작성 중</span>') : ' <span class="badge st-empty">세특 없음</span>'}`;
+  return `<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SLAT 최종 보고서와 세특</title>
+<style>${css}
+${SETEUK_EXPORT_CSS}</style>
+</head>
+<body>
+<main class="x-wrap" id="top">
+  <header class="x-cover">
+    <h1>SLAT 최종 보고서와 세특</h1>
+    <p class="muted">${total}명 · ${esc(new Date().toLocaleString('ko-KR'))} 기준</p>
+    <p class="x-warn">교사용 자료입니다. 학생 개인정보가 들어 있으니 외부에 공유하지 마세요.</p>
+  </header>
+  <nav class="x-toc">${groups.map(({ t, list }) => `
+    <section><h2>${esc(t.name)}</h2><ol>${list.map(({ m, s }) => `
+      <li><a href="#s-${esc(m.sid)}">${esc(m.sid)} ${esc(m.name)}</a>${s.done ? ' <span class="badge st-approved">확정</span>' : ''}</li>`).join('')}</ol></section>`).join('')}
+  </nav>
+  ${groups.map(({ t, list }) => list.map(({ m, r, s }) => `
+  <section class="x-student" id="s-${esc(m.sid)}">
+    <div class="x-bar"><span class="x-team">${esc(t.name)}</span><b>${esc(m.sid)} ${esc(m.name)}</b>${badges(r, s)}</div>
+    <div class="x-grid">
+      <div class="x-report">${r.status === 'empty' ? '<div class="card x-empty">아직 작성한 최종 보고서가 없습니다.</div>' : reportSheet(t, m, r)}</div>
+      <aside class="x-seteuk"><h2>세부능력 및 특기사항</h2>${box(s)}<a class="x-top" href="#top">↑ 목차로</a></aside>
+    </div>
+  </section>`).join('')).join('')}
+</main>
+</body>
+</html>`;
 }
 
 async function renderSeteuk(teamId, sid) {
